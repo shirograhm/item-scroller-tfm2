@@ -872,13 +872,17 @@ fn dump_unresolved(names: &[String]) {
 
 // --- the Boots section ----------------------------------------------------
 
+/// The template's slot width, used when the grid has none to measure.
+const SLOT_WIDTH: f32 = 117.0;
+
 /// One rebuilt item slot: the exe's `item_info_component/item_slot` template,
 /// named by the item id the way the exe names its own, with the icon and name
-/// the exe would have filled in.
-fn boots_slot_source(id: &str) -> String {
+/// the exe would have filled in. `width` is the grid's own slot width (see
+/// [`even_slot_widths`]), so the rebuilt slots line up with the rest.
+fn boots_slot_source(id: &str, width: f32) -> String {
     format!(
         "{id}:color_icon_button {{ @\"asset/base/style/main#tertiary_button\"; \
-           width: 117px; height: 124px; rounding: 12; \
+           width: {width}px; height: 124px; rounding: 12; \
            #{SLOT_ICON}:image {{ width: 64px; height: 64px; anchor_x: 0.5; pivot_x: 0.5; \
              y: 10px; ignore_event: true; source: \"{ICON_SHEET}\"; rect_tag: \"{id}\"; }} \
            #name_bg:color {{ width: 115px; height: 41px; anchor_x: 0.5; pivot_x: 0.5; \
@@ -907,6 +911,14 @@ fn boots_header_source() -> String {
 ///
 /// The originals go first: sibling names are unique, and the rebuilt slots take
 /// the same ones.
+///
+/// Game 0.8.0 lays the grid out as a flow that wraps by width, with every slot
+/// sized for the column it was made for (137 or 136 px, so seven fill a row to
+/// the pixel). A removed slot shifts the ones after it into columns of another
+/// width, and a row then overflows by a pixel and wraps one slot early: the
+/// short rows the Boots section used to leave behind. So every slot left gets
+/// one width, the narrowest the grid has, which still fits seven to a row; on
+/// earlier games, whose slots are all 117 px, that changes nothing.
 fn regroup_boots(ctx: &mut StableClient<'_>, contents: &str) -> bool {
     let children = ctx.ui_child_names(contents);
     if children.iter().any(|name| name == BOOTS_HEADER) {
@@ -920,15 +932,87 @@ fn regroup_boots(ctx: &mut StableClient<'_>, contents: &str) -> bool {
     if present.is_empty() {
         return false;
     }
+    let slots: Vec<String> = children
+        .iter()
+        .filter(|name| !present.contains(&name.as_str()))
+        .map(|name| join(contents, name))
+        .filter(|slot| ctx.ui_exists(&join(slot, SLOT_ICON)))
+        .collect();
+    let width = narrowest(ctx, &slots);
     for id in &present {
         ctx.ui_remove_node(&join(contents, id));
     }
+    drop_spacers(ctx, contents);
+    if let Some(width) = width {
+        even_slot_widths(ctx, &slots, width);
+    }
     ctx.ui_spawn_source(contents, &boots_header_source());
+    let width = width.unwrap_or(SLOT_WIDTH);
     for id in &present {
-        ctx.ui_spawn_source(contents, &boots_slot_source(id));
+        ctx.ui_spawn_source(contents, &boots_slot_source(id, width));
     }
     true
 }
+
+/// The narrowest of `slots` in the last layout pass, or `None` before there
+/// has been one.
+fn narrowest(ctx: &StableClient<'_>, slots: &[String]) -> Option<f32> {
+    slots
+        .iter()
+        .filter_map(|slot| ctx.ui_node_rect(slot))
+        .map(|(_, _, width, _)| width)
+        .filter(|width| *width >= 1.0)
+        .reduce(f32::min)
+        .map(f32::floor)
+}
+
+/// Gives every one of `slots` the same `width` (see [`regroup_boots`]).
+fn even_slot_widths(ctx: &mut StableClient<'_>, slots: &[String], width: f32) {
+    let style = format!("width: {width}px;");
+    for slot in slots {
+        ctx.ui_set_properties(slot, &style);
+    }
+}
+
+/// Removes the grid's padding: the unnamed, empty cells game 0.8.0 adds to
+/// fill each tier's last row. With the boots gone a tier keeps the padding
+/// its old length needed, which can spill into a row of its own and leave an
+/// empty band above the next tier; the tier headers start a new row anyway.
+///
+/// An unnamed child can only be reached as `contents` plus an empty segment,
+/// so each removal first proves that path names a childless `empty` node, and
+/// never the grid itself, which has hundreds of children.
+fn drop_spacers(ctx: &mut StableClient<'_>, contents: &str) {
+    let spacer = format!("{contents}.");
+    for _ in 0..64 {
+        let is_spacer = ctx.ui_exists(&spacer)
+            && ctx.ui_child_count(&spacer) == Some(0)
+            && ctx.ui_runner_name(&spacer).as_deref() == Some("empty");
+        if !is_spacer || !ctx.ui_remove_node(&spacer) {
+            return;
+        }
+    }
+}
+
+/// Grows the grid to hold the Boots section. The exe sizes the grid for what
+/// it put in, so the rebuilt slots past its end could not be scrolled to on
+/// game 0.8.0. Rects come from the last layout pass, so this runs every frame
+/// the screen is up and stops once the grid reaches past its last slot.
+fn fit_boots_section(ctx: &mut StableClient<'_>, contents: &str) {
+    let Some(last) = BOOTS.iter().rev().map(|id| join(contents, id)).find(|slot| ctx.ui_exists(slot)) else {
+        return;
+    };
+    let (Some((_, top, _, height)), Some((_, y, _, h))) = (ctx.ui_node_rect(contents), ctx.ui_node_rect(&last)) else {
+        return;
+    };
+    let needed = (y + h - top).ceil() + BOOTS_BOTTOM_PAD;
+    if h >= 1.0 && needed > height + 0.5 {
+        ctx.ui_set_properties(contents, &format!("height: {needed}px;"));
+    }
+}
+
+/// Room left under the Boots section's last row, as under the exe's last tier.
+const BOOTS_BOTTOM_PAD: f32 = 12.0;
 
 // --- the total price ------------------------------------------------------
 
@@ -1476,6 +1560,11 @@ impl StableExtension for ItemFilter {
                 count = ctx.ui_child_count(&contents).unwrap_or(0);
             }
         }
+        // Once laid out, the Boots section has to be inside the grid's height
+        // to be scrolled to (game 0.8.0).
+        if state.regrouped {
+            fit_boots_section(ctx, &contents);
+        }
 
         let changed = Self::poll(&mut state, ctx, &root);
 
@@ -1711,9 +1800,11 @@ mod tests {
     #[test]
     fn boots_section_sources() {
         assert_eq!(BOOTS[0], "boots");
-        let slot = boots_slot_source("mercurys_treads");
+        let slot = boots_slot_source("mercurys_treads", 136.0);
         assert!(slot.starts_with("mercurys_treads:color_icon_button"));
         assert!(slot.contains("rect_tag: \"mercurys_treads\""));
+        assert!(slot.contains("width: 136px;"));
+        assert!(boots_slot_source("boots", SLOT_WIDTH).contains("width: 117px;"));
         assert!(boots_header_source().starts_with("boots_header:empty"));
     }
 }
