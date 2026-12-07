@@ -144,6 +144,7 @@ const SCREEN_LIST: &str = "data.item_list";
 /// template.
 const SLOT_ICON: &str = "icon";
 const SLOT_NAME: &str = "name";
+const SLOT_NAME_BG: &str = "name_bg";
 
 const ROOT_NODE: &str = "item_filter";
 /// The card column, and the node the control keeps itself pinned above.
@@ -582,11 +583,21 @@ fn absorb_mod_files(dirs: &[PathBuf], items: &mut ItemStats) {
 }
 
 /// Prices and build paths from mods' merges over the game's item document.
-fn absorb_mod_paths(dirs: &[PathBuf], entries: &mut PathEntries) {
+fn absorb_mod_paths(dirs: &[PathBuf], entries: &mut PathEntries, icons: &mut BTreeMap<String, String>) {
     for dir in dirs {
         if let Some(text) = merged_file(dir, ITEM_SETTING_ASSET, MOD_ITEM_SETTING) {
-            each_setting_item(&text, |id, entry| absorb_path_entry(entries, id, entry));
+            each_setting_item(&text, |id, entry| {
+                absorb_path_entry(entries, id, entry);
+                absorb_icon(icons, id, entry);
+            });
         }
+    }
+}
+
+/// An item's icon frame in the item icon sheet, which a later source replaces.
+fn absorb_icon(icons: &mut BTreeMap<String, String>, id: &str, entry: &serde_json::Value) {
+    if let Some(icon) = entry.get("icon").and_then(|icon| icon.as_str()) {
+        icons.insert(id.to_string(), icon.to_string());
     }
 }
 
@@ -870,121 +881,347 @@ fn dump_unresolved(names: &[String]) {
     }
 }
 
+// --- the UI style ---------------------------------------------------------
+
+/// The game's settings file, relative to its folder, and the setting in it
+/// that picks the UI style: `Classic`, or game 0.8.0's redesign in `Light` or
+/// `Dark`. The redesign swaps every layout for a `_d` twin, Item Info's grid
+/// included, and builds that grid its own way.
+const GAME_CONFIG: &str = "config/game/base.json";
+const UI_STYLE_KEY: &str = "ui_style";
+const CLASSIC_STYLE: &str = "Classic";
+
+/// Whether the game is on its Classic UI style, the one the Boots section is
+/// built for. A missing file or setting means a game from before the
+/// redesign, which only had Classic.
+fn classic_style() -> bool {
+    let Ok(cwd) = std::env::current_dir() else {
+        return true;
+    };
+    std::fs::read_to_string(cwd.join(GAME_CONFIG))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|config| config.get(UI_STYLE_KEY)?.as_str().map(str::to_string))
+        .is_none_or(|style| style == CLASSIC_STYLE)
+}
+
+/// When the game config was last written, which is when the style can have
+/// changed: it is checked every frame, and [`classic_style`] only re-read
+/// when it moves.
+fn style_stamp() -> Option<std::time::SystemTime> {
+    let cwd = std::env::current_dir().ok()?;
+    std::fs::metadata(cwd.join(GAME_CONFIG)).ok()?.modified().ok()
+}
+
+// --- the builds sections --------------------------------------------------
+
+/// The card's "Builds From" and "Builds Into" sections, under the screen's
+/// `data` node, and the list inside each.
+const SUB_SECTION: &str = "item_detail.sub_items_section";
+const UPPER_SECTION: &str = "item_detail.upper_items_section";
+const SECTION_SLOTS: &str = "slots";
+/// Where "Builds From" sits on the card, whatever the description's length:
+/// below the 300 px the layout gives the description, from y 100.
+const SUB_Y: u32 = 410;
+/// A section's title above its list (the layout's `slots` y), one
+/// `related_item_slot` row and the gap between rows (the list's `spacing_y`).
+const SECTION_HEADER: u32 = 27;
+const RELATED_ROW: u32 = 40;
+const RELATED_SPACING: u32 = 8;
+/// Between the end of "Builds From" and the "Builds Into" title.
+const SECTION_GAP: u32 = 16;
+/// The builds-into list's height in the layout (seven rows), the card's
+/// height, and the room the list keeps above the card's bottom edge.
+const INTO_HEIGHT: u32 = 328;
+const CARD_HEIGHT: u32 = 916;
+const CARD_BOTTOM_PAD: u32 = 20;
+/// The list never shrinks below one row, even when it has to run past the
+/// card's edge to keep it.
+const INTO_MIN_HEIGHT: u32 = RELATED_ROW;
+
+/// Where "Builds Into" sits: right under "Builds From" and its `rows`, or
+/// in its place when there are none.
+fn builds_into_y(rows: usize) -> u32 {
+    if rows == 0 {
+        return SUB_Y;
+    }
+    let rows = rows as u32;
+    SUB_Y + SECTION_HEADER + rows * RELATED_ROW + (rows - 1) * RELATED_SPACING + SECTION_GAP
+}
+
+/// The builds-into list's height when its section sits at `y`: the layout's,
+/// or less when that would run past the card's bottom edge, which would leave
+/// the list's last rows where no scrolling reaches them.
+fn builds_into_height(y: u32) -> u32 {
+    let room = CARD_HEIGHT.saturating_sub(CARD_BOTTOM_PAD + y + SECTION_HEADER);
+    room.clamp(INTO_MIN_HEIGHT, INTO_HEIGHT)
+}
+
+/// Puts the card's builds sections back at fixed places on the Classic style.
+/// Game 0.8.0 moves them to follow the description, so they jumped about from
+/// item to item. The exe sets their `y` when it fills the card, so this
+/// writes it back every frame; the list's height only changes with the rows
+/// above it.
+fn pin_sections(state: &mut State, ctx: &mut StableClient<'_>, host: &str) {
+    let sub = join(host, SUB_SECTION);
+    let upper = join(host, UPPER_SECTION);
+    if !ctx.ui_exists(&sub) || !ctx.ui_exists(&upper) {
+        return;
+    }
+    let rows = match ctx.ui_visible(&sub) {
+        Some(true) => ctx.ui_child_count(&join(&sub, SECTION_SLOTS)).unwrap_or(0),
+        _ => 0,
+    };
+    let y = builds_into_y(rows);
+    ctx.ui_set_properties(&sub, &format!("y: {SUB_Y}px;"));
+    ctx.ui_set_properties(&upper, &format!("y: {y}px;"));
+    let height = builds_into_height(y);
+    if state.into_height != Some(height) {
+        let list = join(&upper, SECTION_SLOTS);
+        if ctx.ui_set_properties(&list, &format!("height: {height}px;")) {
+            state.into_height = Some(height);
+        }
+    }
+}
+
 // --- the Boots section ----------------------------------------------------
 
-/// The template's slot width, used when the grid has none to measure.
-const SLOT_WIDTH: f32 = 117.0;
+/// How much narrower than its slot a slot's name strip and label are. The
+/// slot itself is as wide as its column (see [`column_width`]).
+const NAME_BG_INSET: f32 = 2.0;
+const NAME_INSET: f32 = 5.0;
+/// A tier header is told from a slot by this child, as the exe tells them.
+const HEADER_TEXT: &str = "text";
+/// Game 0.8.0's Classic grid is seven columns. Its sizing pass
+/// (`item_info_ui.rs`, around line 320) walks the grid's children, treats
+/// every child without a `text` child as a cell, and sizes them seven at a
+/// time; a cell count that is not a whole number of rows panics the game
+/// ("range end index 371 out of range for slice of length 369"). The exe pads
+/// every tier with empty cells to whole rows, and so does the rebuilt grid.
+const GRID_COLUMNS: usize = 7;
+/// Padding cells the rebuilt grid adds, named so they can be told apart.
+const PAD_PREFIX: &str = "pad_";
+/// Frames the grid's child count must hold still before it is rebuilt, so a
+/// grid the exe is still filling is never taken apart half made.
+const SETTLE_FRAMES: u32 = 3;
+
+/// One section of the grid as the exe built it: a header, and the items under
+/// it as `(id, name text)`.
+struct GridSection {
+    header: Option<(String, String)>,
+    slots: Vec<(String, String)>,
+}
+
+/// Escapes text for a `.ui` string literal.
+fn ui_string(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"")
+}
 
 /// One rebuilt item slot: the exe's `item_info_component/item_slot` template,
 /// named by the item id the way the exe names its own, with the icon and name
-/// the exe would have filled in. `width` is the grid's own slot width (see
-/// [`even_slot_widths`]), so the rebuilt slots line up with the rest.
-fn boots_slot_source(id: &str, width: f32) -> String {
+/// the exe gave it.
+fn slot_source(id: &str, name: &str, icon: &str, width: f32) -> String {
+    let name_bg = width - NAME_BG_INSET;
+    let label = width - NAME_INSET;
+    let name = ui_string(name);
+    let icon = ui_string(icon);
     format!(
         "{id}:color_icon_button {{ @\"asset/base/style/main#tertiary_button\"; \
            width: {width}px; height: 124px; rounding: 12; \
            #{SLOT_ICON}:image {{ width: 64px; height: 64px; anchor_x: 0.5; pivot_x: 0.5; \
-             y: 10px; ignore_event: true; source: \"{ICON_SHEET}\"; rect_tag: \"{id}\"; }} \
-           #name_bg:color {{ width: 115px; height: 41px; anchor_x: 0.5; pivot_x: 0.5; \
+             y: 10px; ignore_event: true; source: \"{ICON_SHEET}\"; rect_tag: \"{icon}\"; }} \
+           #{SLOT_NAME_BG}:color {{ width: {name_bg}px; height: 41px; anchor_x: 0.5; pivot_x: 0.5; \
              anchor_y: 1; pivot_y: 1; y: -1px; color: #0f1016ff; \
              rounding: Individual {{ top_left: 0; top_right: 0; bottom_left: 12; \
                bottom_right: 12; }} ignore_event: true; }} \
-           #name:label {{ @\"asset/base/style/main#label\"; width: 112px; height: 41px; \
+           #{SLOT_NAME}:label {{ @\"asset/base/style/main#label\"; width: {label}px; height: 41px; \
              anchor_x: 0.5; pivot_x: 0.5; anchor_y: 1; pivot_y: 1; \
              align_x: Center; align_y: Center; size: 14; \
-             text: \"#asset/base/text/item?{id}.name\"; }} }}"
+             text: \"{name}\"; }} }}"
     )
 }
 
-/// The Boots section's header: the exe's `item_info_component/tier_header`.
-fn boots_header_source() -> String {
+/// The name text a slot is spawned with when the exe's own could not be read.
+fn item_name_ref(id: &str) -> String {
+    format!("{ITEM_NAME_PREFIX}{id}{ITEM_NAME_SUFFIX}")
+}
+
+/// A tier header: the exe's `item_info_component/tier_header`.
+fn header_source(name: &str, text: &str) -> String {
+    let text = ui_string(text);
     format!(
-        "{BOOTS_HEADER}:empty {{ width: 1010px; height: 32px; \
-           #text:label {{ @\"asset/base/style/main#label\"; width: 100%; height: 32px; \
-             size: 16; color: #e8e8e8ff; align_y: Center; text: \"{BOOTS_HEADER_TEXT}\"; }} }}"
+        "{name}:empty {{ width: 1010px; height: 32px; \
+           #{HEADER_TEXT}:label {{ @\"asset/base/style/main#label\"; width: 100%; height: 32px; \
+             size: 16; color: #e8e8e8ff; align_y: Center; text: \"{text}\"; }} }}"
     )
+}
+
+/// An empty cell, as the exe pads a tier's last row with.
+fn pad_source(index: usize, width: f32) -> String {
+    format!("{PAD_PREFIX}{index}:empty {{ width: {width}px; height: 124px; ignore_event: true; }}")
+}
+
+/// The grid's width in the layout (`#contents`) and the gap between its
+/// columns (its Table's `spacing_x`).
+const GRID_WIDTH: f32 = 1002.0;
+const GRID_SPACING: f32 = 8.0;
+
+/// The width of the grid's column `col`. The exe widens its own cells from
+/// the template's 117 px to fill seven columns, but not cells spawned after
+/// it built the grid: at 117 px eight fit in a row, so a tier's padding
+/// spilled onto a row of its own and left a gap. The columns share the room
+/// in whole pixels (136 or 137), as the exe's do.
+fn column_width(col: usize) -> f32 {
+    let room = GRID_WIDTH - GRID_SPACING * (GRID_COLUMNS - 1) as f32;
+    let edge = |n: usize| (room * n as f32 / GRID_COLUMNS as f32).round();
+    edge(col % GRID_COLUMNS + 1) - edge(col % GRID_COLUMNS)
+}
+
+/// How many empty cells round `cells` up to whole rows.
+fn padding_for(cells: usize) -> usize {
+    (GRID_COLUMNS - cells % GRID_COLUMNS) % GRID_COLUMNS
+}
+
+/// Hidden cells that keep a grid built by another UI style a whole number of
+/// rows. The override serves every style from one layout, so switching from
+/// Light or Dark back to Classic keeps the screen and runs the Classic sizing
+/// pass over the redesign's grid: its `band`, `tier_rowN`s and slots all count
+/// as cells there, unpadded, and the game panicked ("range end index 371 out
+/// of range for slice of length 369"). They start with [`PAD_PREFIX`], so the
+/// Boots rebuild takes them down with its own padding.
+const GUARD_PREFIX: &str = "pad_guard_";
+
+/// The grid's cells as game 0.8.0's Classic sizing pass counts them: every
+/// child without a `text` child. Unnamed children are the exe's padding.
+fn grid_cells(ctx: &StableClient<'_>, contents: &str, children: &[String]) -> usize {
+    children
+        .iter()
+        .filter(|name| name.is_empty() || !ctx.ui_exists(&join(&join(contents, name), HEADER_TEXT)))
+        .count()
+}
+
+fn guard_source(index: usize) -> String {
+    format!("{GUARD_PREFIX}{index}:empty {{ width: 0px; height: 0px; visible: false; ignore_event: true; }}")
+}
+
+/// Pads the grid with guard cells to whole rows (see [`GUARD_PREFIX`]). Only
+/// for the styles other than Classic: on Classic the exe and the Boots rebuild
+/// keep the grid whole themselves, and a guard there would throw it off.
+/// Checked whenever the child count changes; returns whether it added any.
+fn guard_grid(state: &mut State, ctx: &mut StableClient<'_>, contents: &str, count: usize) -> bool {
+    if state.guarded == Some(count) {
+        return false;
+    }
+    let children = ctx.ui_child_names(contents);
+    let missing = padding_for(grid_cells(ctx, contents, &children));
+    for _ in 0..missing {
+        ctx.ui_spawn_source(contents, &guard_source(state.guards));
+        state.guards += 1;
+    }
+    state.guarded = Some(ctx.ui_child_count(contents).unwrap_or(0));
+    missing > 0
+}
+
+/// Reads the grid's sections in order, or `None` when it holds anything this
+/// does not know, which is then left alone.
+fn read_grid(ctx: &StableClient<'_>, contents: &str, children: &[String]) -> Option<Vec<GridSection>> {
+    let mut sections: Vec<GridSection> = Vec::new();
+    for name in children {
+        // The exe's padding is unnamed; the rebuilt grid has its own, and so
+        // does the guard. All of it is made again for the rebuilt grid.
+        if name.is_empty() || name.starts_with(PAD_PREFIX) {
+            continue;
+        }
+        let node = join(contents, name);
+        let text = join(&node, HEADER_TEXT);
+        if ctx.ui_exists(&text) {
+            let text = ctx.ui_text(&text).unwrap_or_default();
+            sections.push(GridSection { header: Some((name.clone(), text)), slots: Vec::new() });
+        } else if ctx.ui_exists(&join(&node, SLOT_ICON)) {
+            let label = ctx
+                .ui_text(&join(&node, SLOT_NAME))
+                .filter(|label| !label.is_empty())
+                .unwrap_or_else(|| item_name_ref(name));
+            if sections.is_empty() {
+                sections.push(GridSection { header: None, slots: Vec::new() });
+            }
+            sections.last_mut()?.slots.push((name.clone(), label));
+        } else {
+            return None;
+        }
+    }
+    Some(sections)
 }
 
 /// Moves every boots slot in the grid into a Boots section after the last tier.
 /// Returns whether it changed the grid, which it does not when no boots are in
-/// it (the pack is not installed) or the grid has not been populated yet.
+/// it (the pack is not installed), the grid has not been populated yet, or it
+/// holds a child this does not recognise.
 ///
-/// The originals go first: sibling names are unique, and the rebuilt slots take
-/// the same ones.
-///
-/// Game 0.8.0 lays the grid out as a flow that wraps by width, with every slot
-/// sized for the column it was made for (137 or 136 px, so seven fill a row to
-/// the pixel). A removed slot shifts the ones after it into columns of another
-/// width, and a row then overflows by a pixel and wraps one slot early: the
-/// short rows the Boots section used to leave behind. So every slot left gets
-/// one width, the narrowest the grid has, which still fits seven to a row; on
-/// earlier games, whose slots are all 117 px, that changes nothing.
-fn regroup_boots(ctx: &mut StableClient<'_>, contents: &str) -> bool {
+/// The stable API can only append, so the grid is taken down and built again
+/// in order, each tier padded to whole rows (see [`GRID_COLUMNS`]). The exe
+/// finds its slots by name, which the rebuilt ones keep, and sizes them to
+/// their columns itself.
+fn regroup_boots(ctx: &mut StableClient<'_>, contents: &str, icons: &BTreeMap<String, String>) -> bool {
     let children = ctx.ui_child_names(contents);
     if children.iter().any(|name| name == BOOTS_HEADER) {
         return false;
     }
-    let present: Vec<&str> = BOOTS
-        .iter()
-        .copied()
-        .filter(|id| children.iter().any(|name| name == id))
-        .collect();
-    if present.is_empty() {
+    if !BOOTS.iter().any(|id| children.iter().any(|name| name == id)) {
         return false;
     }
-    let slots: Vec<String> = children
+    let Some(sections) = read_grid(ctx, contents, &children) else {
+        return false;
+    };
+    let boots: Vec<(String, String)> = BOOTS
         .iter()
-        .filter(|name| !present.contains(&name.as_str()))
-        .map(|name| join(contents, name))
-        .filter(|slot| ctx.ui_exists(&join(slot, SLOT_ICON)))
+        .filter_map(|id| sections.iter().flat_map(|section| &section.slots).find(|(slot, _)| slot == id))
+        .cloned()
         .collect();
-    let width = narrowest(ctx, &slots);
-    for id in &present {
-        ctx.ui_remove_node(&join(contents, id));
+
+    for name in children.iter().filter(|name| !name.is_empty()) {
+        ctx.ui_remove_node(&join(contents, name));
     }
-    drop_spacers(ctx, contents);
-    if let Some(width) = width {
-        even_slot_widths(ctx, &slots, width);
+    drop_spacers(ctx, contents, children.len());
+
+    let icon = |id: &str| icons.get(id).cloned().unwrap_or_else(|| id.to_string());
+    let mut pads = 0;
+    // Every section starts a row, so a cell's column is its place in it.
+    let mut pad = |ctx: &mut StableClient<'_>, cells: usize| {
+        for col in cells..cells + padding_for(cells) {
+            ctx.ui_spawn_source(contents, &pad_source(pads, column_width(col)));
+            pads += 1;
+        }
+    };
+    for section in &sections {
+        if let Some((name, text)) = &section.header {
+            ctx.ui_spawn_source(contents, &header_source(name, text));
+        }
+        let mut cells = 0;
+        for (id, name) in &section.slots {
+            if BOOTS.contains(&id.as_str()) {
+                continue;
+            }
+            ctx.ui_spawn_source(contents, &slot_source(id, name, &icon(id), column_width(cells)));
+            cells += 1;
+        }
+        pad(ctx, cells);
     }
-    ctx.ui_spawn_source(contents, &boots_header_source());
-    let width = width.unwrap_or(SLOT_WIDTH);
-    for id in &present {
-        ctx.ui_spawn_source(contents, &boots_slot_source(id, width));
+    ctx.ui_spawn_source(contents, &header_source(BOOTS_HEADER, BOOTS_HEADER_TEXT));
+    for (col, (id, name)) in boots.iter().enumerate() {
+        ctx.ui_spawn_source(contents, &slot_source(id, name, &icon(id), column_width(col)));
     }
+    pad(ctx, boots.len());
     true
 }
 
-/// The narrowest of `slots` in the last layout pass, or `None` before there
-/// has been one.
-fn narrowest(ctx: &StableClient<'_>, slots: &[String]) -> Option<f32> {
-    slots
-        .iter()
-        .filter_map(|slot| ctx.ui_node_rect(slot))
-        .map(|(_, _, width, _)| width)
-        .filter(|width| *width >= 1.0)
-        .reduce(f32::min)
-        .map(f32::floor)
-}
-
-/// Gives every one of `slots` the same `width` (see [`regroup_boots`]).
-fn even_slot_widths(ctx: &mut StableClient<'_>, slots: &[String], width: f32) {
-    let style = format!("width: {width}px;");
-    for slot in slots {
-        ctx.ui_set_properties(slot, &style);
-    }
-}
-
-/// Removes the grid's padding: the unnamed, empty cells game 0.8.0 adds to
-/// fill each tier's last row. With the boots gone a tier keeps the padding
-/// its old length needed, which can spill into a row of its own and leave an
-/// empty band above the next tier; the tier headers start a new row anyway.
-///
-/// An unnamed child can only be reached as `contents` plus an empty segment,
-/// so each removal first proves that path names a childless `empty` node, and
-/// never the grid itself, which has hundreds of children.
-fn drop_spacers(ctx: &mut StableClient<'_>, contents: &str) {
+/// Removes the exe's padding: the unnamed, empty cells it fills each tier's
+/// last row with. An unnamed child can only be reached as `contents` plus an
+/// empty segment, so each removal first proves that path names a childless
+/// `empty` node, and never the grid itself.
+fn drop_spacers(ctx: &mut StableClient<'_>, contents: &str, at_most: usize) {
     let spacer = format!("{contents}.");
-    for _ in 0..64 {
+    for _ in 0..at_most {
         let is_spacer = ctx.ui_exists(&spacer)
             && ctx.ui_child_count(&spacer) == Some(0)
             && ctx.ui_runner_name(&spacer).as_deref() == Some("empty");
@@ -994,10 +1231,12 @@ fn drop_spacers(ctx: &mut StableClient<'_>, contents: &str) {
     }
 }
 
-/// Grows the grid to hold the Boots section. The exe sizes the grid for what
-/// it put in, so the rebuilt slots past its end could not be scrolled to on
-/// game 0.8.0. Rects come from the last layout pass, so this runs every frame
-/// the screen is up and stops once the grid reaches past its last slot.
+/// Fits the grid's height to the Boots section, its last row. The exe sizes
+/// the grid for what it put in, so the rebuilt slots past its end could not be
+/// scrolled to on game 0.8.0. Rects come from the last layout pass, and one
+/// taken while the exe is still sizing the slots can be far off, so this runs
+/// every frame the screen is up and corrects the height both ways: a grid
+/// left too tall scrolled far past its last row.
 fn fit_boots_section(ctx: &mut StableClient<'_>, contents: &str) {
     let Some(last) = BOOTS.iter().rev().map(|id| join(contents, id)).find(|slot| ctx.ui_exists(slot)) else {
         return;
@@ -1006,13 +1245,18 @@ fn fit_boots_section(ctx: &mut StableClient<'_>, contents: &str) {
         return;
     };
     let needed = (y + h - top).ceil() + BOOTS_BOTTOM_PAD;
-    if h >= 1.0 && needed > height + 0.5 {
+    if h >= 1.0 && y >= top && (needed - height).abs() > 0.5 {
         ctx.ui_set_properties(contents, &format!("height: {needed}px;"));
     }
 }
 
-/// Room left under the Boots section's last row, as under the exe's last tier.
-const BOOTS_BOTTOM_PAD: f32 = 12.0;
+/// Room left under the Boots section's last row when scrolled to the end: the
+/// same margin as above the first row. The list scrolls by the grid's height
+/// alone, not counting the grid's own offset (`#contents` y), so that much is
+/// added on top or the margin is lost under the list's bottom edge.
+const GRID_Y: f32 = 12.0;
+const BOOTS_BOTTOM_MARGIN: f32 = 12.0;
+const BOOTS_BOTTOM_PAD: f32 = GRID_Y + BOOTS_BOTTOM_MARGIN;
 
 // --- the total price ------------------------------------------------------
 
@@ -1275,6 +1519,27 @@ struct State {
     placed: Option<i32>,
     /// Whether [`regroup_boots`] has rebuilt the current grid's Boots section.
     regrouped: bool,
+    /// The grid's child count last frame, and for how many frames since it
+    /// has held (see [`SETTLE_FRAMES`]).
+    grid_seen: Option<usize>,
+    grid_held: u32,
+    /// Every item's icon frame, from the item settings, for rebuilding slots.
+    icons: BTreeMap<String, String>,
+    /// The child count [`regroup_boots`] last found nothing to move at, so it
+    /// is not retried every frame until the grid changes.
+    regroup_missed: Option<usize>,
+    /// Whether the game is on its Classic UI style (see [`classic_style`]),
+    /// read each time the screen opens, since the player can change it.
+    classic: Option<bool>,
+    /// The game config's modified time when `classic` was read, so a style
+    /// changed while the screen is open is noticed (see [`style_stamp`]).
+    style_stamp: Option<std::time::SystemTime>,
+    /// The grid's child count [`guard_grid`] last checked, and how many
+    /// guard cells it has added.
+    guarded: Option<usize>,
+    guards: usize,
+    /// The builds-into list's height as last written by [`pin_sections`].
+    into_height: Option<u32>,
     /// Every item's price and what it is built from, for [`show_total`].
     paths: Paths,
     /// The [`SERVER_ITEMS_READ`] count `paths` was made from.
@@ -1316,12 +1581,15 @@ impl ItemFilter {
             .ok()
             .and_then(|items| items.clone())
             .or_else(|| ctx.setting_get_json(SettingTargetV1::ItemSetting, ""));
+        let mut icons = BTreeMap::new();
         if let Some(document) = settings {
             each_setting_item(&document, |id, entry| {
-                absorb_path_entry(&mut entries, id, entry)
+                absorb_path_entry(&mut entries, id, entry);
+                absorb_icon(&mut icons, id, entry);
             });
         }
-        absorb_mod_paths(&mod_dirs(), &mut entries);
+        absorb_mod_paths(&mod_dirs(), &mut entries, &mut icons);
+        state.icons = icons;
         state.paths = link(&entries);
         // The card is priced afresh from the new paths.
         state.price = None;
@@ -1462,6 +1730,14 @@ impl StableExtension for ItemFilter {
             state.applied = None;
             state.placed = None;
             state.regrouped = false;
+            state.grid_seen = None;
+            state.grid_held = 0;
+            state.regroup_missed = None;
+            state.classic = None;
+            state.style_stamp = None;
+            state.guarded = None;
+            state.guards = 0;
+            state.into_height = None;
             state.price = None;
             state.asked_server = false;
         }
@@ -1552,17 +1828,53 @@ impl StableExtension for ItemFilter {
             if state.regrouped && !ctx.ui_exists(&join(&contents, BOOTS_HEADER)) {
                 state.regrouped = false;
             }
-            // Only for `riot_items_tfm2`'s boots: `classed` is set by its own
-            // legendaries being in the grid, so another mod's item that happens
-            // to be called `boots` is never moved.
-            if state.classed && !state.regrouped && regroup_boots(ctx, &contents) {
-                state.regrouped = true;
-                count = ctx.ui_child_count(&contents).unwrap_or(0);
+        }
+        // Only for `riot_items_tfm2`'s boots: `classed` is set by its own
+        // legendaries being in the grid, so another mod's item that happens
+        // to be called `boots` is never moved. It waits for the slots' widths
+        // to hold still, since it measures them.
+        //
+        // The redesigned UI styles build the grid another way, which the Boots
+        // section is not made for: there the grid is left as the exe built it.
+        //
+        // The style can change with the screen open, from the options.
+        let stamp = style_stamp();
+        if state.style_stamp != stamp {
+            state.style_stamp = stamp;
+            state.classic = None;
+            state.guarded = None;
+            state.regroup_missed = None;
+            state.grid_seen = None;
+            state.grid_held = 0;
+        }
+        let classic = *state.classic.get_or_insert_with(classic_style);
+        if !classic && guard_grid(&mut state, ctx, &contents, count) {
+            count = ctx.ui_child_count(&contents).unwrap_or(0);
+        }
+        if classic && state.classed && !state.regrouped && state.regroup_missed != Some(count) {
+            if count > 0 && state.grid_seen == Some(count) {
+                state.grid_held += 1;
+            } else {
+                state.grid_seen = (count > 0).then_some(count);
+                state.grid_held = 0;
             }
+            if state.grid_held >= SETTLE_FRAMES {
+                if regroup_boots(ctx, &contents, &state.icons) {
+                    state.regrouped = true;
+                    count = ctx.ui_child_count(&contents).unwrap_or(0);
+                } else {
+                    state.regroup_missed = Some(count);
+                }
+                state.grid_seen = None;
+                state.grid_held = 0;
+            }
+        }
+        if classic {
+            pin_sections(&mut state, ctx, &host);
         }
         // Once laid out, the Boots section has to be inside the grid's height
         // to be scrolled to (game 0.8.0).
-        if state.regrouped {
+        if state.regrouped && classic {
             fit_boots_section(ctx, &contents);
         }
 
@@ -1798,13 +2110,59 @@ mod tests {
     }
 
     #[test]
+    fn builds_sections_stay_on_the_card() {
+        assert_eq!(builds_into_y(0), SUB_Y);
+        assert_eq!(builds_into_y(1), 410 + 27 + 40 + 16);
+        assert_eq!(builds_into_y(2), 410 + 27 + 88 + 16);
+        // Up to two rows above, the whole seven-row list fits.
+        assert_eq!(builds_into_height(builds_into_y(2)), INTO_HEIGHT);
+        for rows in 0..12 {
+            let y = builds_into_y(rows);
+            let height = builds_into_height(y);
+            assert!(height >= INTO_MIN_HEIGHT && height <= INTO_HEIGHT);
+            if height > INTO_MIN_HEIGHT {
+                assert!(y + SECTION_HEADER + height + CARD_BOTTOM_PAD <= CARD_HEIGHT);
+            }
+        }
+    }
+
+    #[test]
     fn boots_section_sources() {
         assert_eq!(BOOTS[0], "boots");
-        let slot = boots_slot_source("mercurys_treads", 136.0);
+        let slot = slot_source("mercurys_treads", "Mercury's \"Treads\"", "mercurys_treads", 137.0);
         assert!(slot.starts_with("mercurys_treads:color_icon_button"));
         assert!(slot.contains("rect_tag: \"mercurys_treads\""));
-        assert!(slot.contains("width: 136px;"));
-        assert!(boots_slot_source("boots", SLOT_WIDTH).contains("width: 117px;"));
-        assert!(boots_header_source().starts_with("boots_header:empty"));
+        assert!(slot.contains("width: 137px;"));
+        assert!(slot.contains("#name_bg:color { width: 135px;"));
+        assert!(slot.contains("text: \"Mercury's \\\"Treads\\\"\";"));
+        assert!(header_source(BOOTS_HEADER, BOOTS_HEADER_TEXT).starts_with("boots_header:empty"));
+        assert!(pad_source(3, 136.0).starts_with("pad_3:empty { width: 136px;"));
+        assert!(!pad_source(3, 136.0).contains(HEADER_TEXT));
+        // Guard cells are cells to the exe and padding to the Boots rebuild.
+        assert!(GUARD_PREFIX.starts_with(PAD_PREFIX));
+        assert!(guard_source(2).starts_with("pad_guard_2:empty"));
+        assert!(!guard_source(2).contains(HEADER_TEXT));
+    }
+
+    #[test]
+    fn every_section_fills_whole_rows() {
+        assert_eq!(padding_for(0), 0);
+        assert_eq!(padding_for(7), 0);
+        assert_eq!(padding_for(8), 6);
+        assert_eq!(padding_for(10), 4);
+        for cells in 0..40 {
+            assert_eq!((cells + padding_for(cells)) % GRID_COLUMNS, 0);
+        }
+    }
+
+    #[test]
+    fn seven_columns_fill_the_grid() {
+        let widths: Vec<f32> = (0..GRID_COLUMNS).map(column_width).collect();
+        assert!(widths.iter().all(|&w| w == 136.0 || w == 137.0), "{widths:?}");
+        let row: f32 = widths.iter().sum::<f32>() + GRID_SPACING * (GRID_COLUMNS - 1) as f32;
+        assert_eq!(row, GRID_WIDTH);
+        // An eighth cell no longer fits beside them.
+        assert!(row + GRID_SPACING + widths[0] > GRID_WIDTH);
+        assert_eq!(column_width(GRID_COLUMNS), column_width(0));
     }
 }
