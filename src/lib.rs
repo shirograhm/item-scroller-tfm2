@@ -131,7 +131,7 @@
 //! its item. An item it cannot name, or price, keeps the exe's own number.
 
 use mod_api_stable::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -1441,6 +1441,10 @@ fn read_catalog(ctx: &StableClient<'_>, contents: &str, count: usize, places: &I
         if !places.contains_key(name) && !ctx.ui_exists(&join(&node, SLOT_ICON)) {
             continue;
         }
+        // A repeated slot is one item: its path reaches the first copy only.
+        if slots.iter().any(|(id, _)| id == name) {
+            continue;
+        }
         let Some((x, y, _, h)) = rect(name) else {
             continue;
         };
@@ -1834,10 +1838,52 @@ fn guard_grid(state: &mut State, ctx: &mut StableClient<'_>, contents: &str, cou
     missing > 0
 }
 
+/// The names that more than one item slot in the grid goes by, each with how
+/// many extra there are. Game 0.8.0 spawns a slot per base item and another
+/// per mod item, and `riot_items_tfm2` registers its versions of the base
+/// items under the base keys (`ironsword` ...), so each of those came twice.
+/// A path only reaches the first node of a name, so the second copy could be
+/// neither placed, filtered nor hidden.
+fn duplicate_slots(ctx: &StableClient<'_>, contents: &str, children: &[String]) -> Vec<(String, usize)> {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for name in children.iter().filter(|name| !name.is_empty()) {
+        *counts.entry(name).or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .filter(|(name, n)| *n > 1 && ctx.ui_exists(&join(&join(contents, name), SLOT_ICON)))
+        .map(|(name, n)| (name.to_string(), n - 1))
+        .collect()
+}
+
+/// Takes the extra copies of a repeated item slot out of the grid, so one
+/// slot is left per item (see [`duplicate_slots`]). Only on the styles other
+/// than Classic, which place every piece themselves; on Classic, taking cells
+/// out would break the sizing pass's whole rows (see [`GRID_COLUMNS`]), and
+/// the Boots rebuild leaves the copies out instead ([`read_grid`]). Checked
+/// whenever the child count changes; returns whether it took any out.
+fn drop_duplicate_slots(state: &mut State, ctx: &mut StableClient<'_>, contents: &str, count: usize) -> bool {
+    if state.deduped == Some(count) {
+        return false;
+    }
+    let children = ctx.ui_child_names(contents);
+    let mut dropped = false;
+    for (name, extra) in duplicate_slots(ctx, contents, &children) {
+        let node = join(contents, &name);
+        for _ in 0..extra {
+            dropped |= ctx.ui_remove_node(&node);
+        }
+    }
+    state.deduped = Some(ctx.ui_child_count(contents).unwrap_or(0));
+    dropped
+}
+
 /// Reads the grid's sections in order, or `None` when it holds anything this
-/// does not know, which is then left alone.
+/// does not know, which is then left alone. An item slot that comes twice is
+/// read once, the first time (see [`duplicate_slots`]).
 fn read_grid(ctx: &StableClient<'_>, contents: &str, children: &[String]) -> Option<Vec<GridSection>> {
     let mut sections: Vec<GridSection> = Vec::new();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
     for name in children {
         // The exe's padding is unnamed; the rebuilt grid has its own, and so
         // does the guard. All of it is made again for the rebuilt grid.
@@ -1850,6 +1896,9 @@ fn read_grid(ctx: &StableClient<'_>, contents: &str, children: &[String]) -> Opt
             let text = ctx.ui_text(&text).unwrap_or_default();
             sections.push(GridSection { header: Some((name.clone(), text)), slots: Vec::new() });
         } else if ctx.ui_exists(&join(&node, SLOT_ICON)) {
+            if !seen.insert(name) {
+                continue;
+            }
             let label = ctx
                 .ui_text(&join(&node, SLOT_NAME))
                 .filter(|label| !label.is_empty())
@@ -2429,6 +2478,8 @@ struct State {
     /// guard cells it has added.
     guarded: Option<usize>,
     guards: usize,
+    /// The grid's child count [`drop_duplicate_slots`] last checked.
+    deduped: Option<usize>,
     /// The builds-into list's height as last written by [`pin_sections`].
     into_height: Option<u32>,
     /// Every item's price and what it is built from, for [`show_total`].
@@ -2474,6 +2525,7 @@ impl State {
         self.desc_probe = false;
         self.guarded = None;
         self.guards = 0;
+        self.deduped = None;
         self.into_height = None;
         self.price = None;
         self.asked_server = false;
@@ -2761,6 +2813,7 @@ impl StableExtension for ItemFilter {
             state.style_stamp = stamp;
             state.classic = None;
             state.guarded = None;
+            state.deduped = None;
             state.catalog = None;
             state.catalog_layout = None;
             state.catalog_missed = None;
@@ -2846,7 +2899,12 @@ impl StableExtension for ItemFilter {
         // still, unless it is one already rebuilt this session.
         //
         // The redesigned UI styles build the grid another way, which the Boots
-        // section is not made for: there the grid is left as the exe built it.
+        // section is not made for: there the grid is left as the exe built it,
+        // but for the second copies of repeated items, which go first so the
+        // guard counts the grid without them.
+        if !classic && drop_duplicate_slots(&mut state, ctx, &contents, count) {
+            count = ctx.ui_child_count(&contents).unwrap_or(0);
+        }
         if !classic && guard_grid(&mut state, ctx, &contents, count) {
             count = ctx.ui_child_count(&contents).unwrap_or(0);
         }
