@@ -155,11 +155,6 @@ item_info:item_info_ui {
         y: 12px;
         width: 1002px;
         height: auto;
-
-        child_type: Table {
-          spacing_x: 8px;
-          spacing_y: 8px;
-        }
       }
     }
 
@@ -175,11 +170,24 @@ item_info:item_info_ui {
       }
     }
 
-    #item_detail:empty {
+    #item_detail:scroll_view {
+      speed: 0;
+      pad_reading: true;
+      bar_width: 0;
+      bar: {
+        source: "asset/base/sprite/white";
+        color: #8a94a6ff;
+      }
       width: 540px;
       height: 916px;
       x: 1060px;
       y: 52px;
+
+      #spacer:empty {
+        width: 1px;
+        height: 1px;
+        ignore_event: true;
+      }
 
       #icon_slot:color {
         x: 20px;
@@ -266,17 +274,108 @@ item_info:item_info_ui {
         }
       }
 
+      #chips:empty {
+        visible: false;
+        x: 20px;
+        y: 108px;
+        width: 420px;
+        height: 28px;
+        ignore_event: true;
+
+        #tier_chip:color {
+          width: 70px;
+          height: 28px;
+          color: #6b7280ff;
+          stroke: 1;
+          back_color: #fffffeff;
+          rounding: Uniform { rounding: 6; }
+          ignore_event: true;
+
+          #text:label { @"asset/base/style/main#bold_label"; width: 70px; height: 28px; size: 18; align_x: Center; align_y: Center; color: #6b7280ff; text: ""; ignore_event: true; }
+        }
+
+        #family_chip:color {
+          x: 78px;
+          width: 70px;
+          height: 28px;
+          color: #e9edf2ff;
+          rounding: Uniform { rounding: 6; }
+          ignore_event: true;
+
+          #text:label { @"asset/base/style/main#bold_label"; width: 70px; height: 28px; size: 18; align_x: Center; align_y: Center; color: #465061ff; text: ""; ignore_event: true; }
+        }
+
+        #final_chip:color {
+          visible: false;
+          x: 156px;
+          width: 70px;
+          height: 28px;
+          color: #e9edf2ff;
+          rounding: Uniform { rounding: 6; }
+          ignore_event: true;
+
+          #text:label { @"asset/base/style/main#bold_label"; width: 70px; height: 28px; size: 18; align_x: Center; align_y: Center; color: #465061ff; text: ""; ignore_event: true; }
+        }
+      }
+
       #desc:label {
         @"asset/base/style/main#label";
         x: 20px;
         y: 100px;
         width: 500px;
-        height: auto;
+        height: 300px;
 
         size: 16;
         line_height: 20;
         color: #e8e8e8ff;
         text: "";
+      }
+
+      #effect_box:color {
+        visible: false;
+        x: 20px;
+        y: 240px;
+        width: 420px;
+        height: 80px;
+
+        color: #f6f8faff;
+        rounding: Uniform {
+          rounding: 8;
+        }
+        ignore_event: true;
+
+        #text:label {
+          fit_height: true;
+          @"asset/base/style/main#label";
+          x: 14px;
+          y: 12px;
+          width: 392px;
+          height: 56px;
+
+          size: 18;
+          line_height: 26;
+          color: #141922ff;
+          text: "";
+          ignore_event: true;
+        }
+      }
+
+      #path_line:color {
+        visible: false;
+        x: 20px;
+        y: 340px;
+        width: 420px;
+        height: 1px;
+        color: #dce1e8ff;
+        ignore_event: true;
+      }
+
+      #path:empty {
+        x: 20px;
+        y: 356px;
+        width: 420px;
+        height: 1px;
+        ignore_event: true;
       }
 
       #sub_items_section:empty {
@@ -302,11 +401,6 @@ item_info:item_info_ui {
           y: 27px;
           width: 500px;
           height: auto;
-
-          child_type: Table {
-            spacing_x: 10px;
-            spacing_y: 4px;
-          }
         }
       }
 
@@ -320,7 +414,6 @@ item_info:item_info_ui {
 
         #header:label {
           @"asset/base/style/main#label";
-          y: 110px;
           width: 500px;
           height: 23px;
 
@@ -331,9 +424,9 @@ item_info:item_info_ui {
         }
 
         #slots:scroll_view {
-          y: 137px;
+          y: 27px;
           width: 512px;
-          height: 304px;
+          height: 328px;
 
           speed: 100;
           bar_width: 4;
@@ -349,11 +442,6 @@ item_info:item_info_ui {
           back: {
             source: "asset/base/sprite/white";
             color: #4a4c56ff;
-          }
-
-          child_type: Table {
-            spacing_x: 10px;
-            spacing_y: 4px;
           }
         }
       }
