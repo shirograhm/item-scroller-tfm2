@@ -1419,6 +1419,39 @@ struct Catalog {
     slots: Vec<(String, f32)>,
 }
 
+/// A catalog read earlier this session. The exe builds the grid again every
+/// time the screen opens, the same way each time, so the one read the first
+/// time is used from then on: the items are placed as soon as the grid is
+/// filled, instead of being seen in the exe's order until it has settled and
+/// been measured.
+#[derive(Clone, Debug)]
+struct KnownCatalog {
+    /// The grid it was read from: each place Item Info opens in has its own.
+    contents: String,
+    /// The game config's modified time (see [`style_stamp`]): another style or
+    /// language lays the grid out differently.
+    stamp: Option<std::time::SystemTime>,
+    /// The names of everything in that grid (see [`catalog_pieces`]).
+    pieces: BTreeSet<String>,
+    catalog: Catalog,
+}
+
+/// What tells one catalog from another: its children's names, without the
+/// padding, which is unnamed or the mod's own.
+fn catalog_pieces(children: Vec<String>) -> BTreeSet<String> {
+    children.into_iter().filter(|name| !name.is_empty() && !name.starts_with(PAD_PREFIX)).collect()
+}
+
+/// Frames a catalog is written out in full after it is placed or comes on
+/// screen. The exe may still be placing its pieces then, and the rects that
+/// would show it are a layout pass behind, so going by them let the exe's
+/// order through for a frame.
+const CATALOG_REWRITE_FRAMES: u32 = 6;
+/// The longest the grid is hidden on opening while it is not yet filled the
+/// way it was when its catalog was read. Past this it is not the same grid,
+/// and is shown and read again.
+const CATALOG_VEIL_FRAMES: u32 = 10;
+
 /// Where everything goes, from [`catalog_layout`].
 #[derive(Debug, Default, PartialEq)]
 struct CatalogLayout {
@@ -1591,19 +1624,16 @@ fn apply_catalog(ctx: &mut StableClient<'_>, contents: &str, catalog: &Catalog, 
                 continue;
             }
         }
-        match width {
-            Some(width) => {
-                ctx.ui_set_properties(&slot, &format!("x: {x}px; y: {y}px; width: {width}px; height: {height}px;"));
-                ctx.ui_set_properties(&join(&slot, SLOT_NAME_BG), &format!("width: {}px;", width - NAME_BG_INSET));
-                ctx.ui_set_properties(&join(&slot, SLOT_NAME), &format!("width: {}px;", width - NAME_INSET));
+        let size = |width: Option<f32>, height: Option<f32>| {
+            let width = width.map(|w| format!("width: {w}px;")).unwrap_or_default();
+            let height = height.map(|h| format!("height: {h}px;")).unwrap_or_default();
+            format!("{width} {height}")
+        };
+        ctx.ui_set_properties(&slot, &format!("x: {x}px; y: {y}px; {}", size(width, Some(height))));
+        if width.is_some() || catalog.strip.is_some() {
+            for (label, inset) in [(SLOT_NAME_BG, NAME_BG_INSET), (SLOT_NAME, NAME_INSET)] {
+                ctx.ui_set_properties(&join(&slot, label), &size(width.map(|w| w - inset), catalog.strip));
             }
-            None => {
-                ctx.ui_set_properties(&slot, &format!("x: {x}px; y: {y}px; height: {height}px;"));
-            }
-        }
-        if let Some(strip) = catalog.strip {
-            ctx.ui_set_properties(&join(&slot, SLOT_NAME_BG), &format!("height: {strip}px;"));
-            ctx.ui_set_properties(&join(&slot, SLOT_NAME), &format!("height: {strip}px;"));
         }
     }
     for (badge, y) in &layout.badges {
@@ -2520,6 +2550,17 @@ struct State {
     catalog_seen: Option<usize>,
     catalog_held: u32,
     catalog_missed: Option<usize>,
+    /// The catalogs read this session, one per place the screen opens in.
+    known_catalogs: Vec<KnownCatalog>,
+    /// The child count the grid was last found not to be the known one at.
+    recall_missed: Option<usize>,
+    /// Frames left to write the catalog out in full
+    /// (see [`CATALOG_REWRITE_FRAMES`]).
+    catalog_rewrites: u32,
+    /// Whether this screen's grid has been placed by the mod. One read again
+    /// after that, as when an option is saved with the screen open, is not
+    /// the exe's layout, and is not kept for the next opening.
+    catalog_touched: bool,
     /// The card's stats as cleaned, and the effect box raised to match.
     desc: Option<DescTrim>,
     /// Whether [`DESC_PROBE`] is on this screen.
@@ -2573,6 +2614,9 @@ impl State {
         self.catalog_seen = None;
         self.catalog_held = 0;
         self.catalog_missed = None;
+        self.recall_missed = None;
+        self.catalog_rewrites = 0;
+        self.catalog_touched = false;
         self.desc = None;
         self.desc_probe = false;
         self.guarded = None;
@@ -2631,12 +2675,48 @@ impl ItemFilter {
         state.price = None;
     }
 
+    /// The catalog read from this same grid earlier in the session, if any.
+    fn known_catalog<'a>(state: &'a State, contents: &str) -> Option<&'a KnownCatalog> {
+        state.known_catalogs.iter().find(|known| known.contents == contents && known.stamp == state.style_stamp)
+    }
+
+    /// Takes up the catalog read earlier this session, once the grid holds
+    /// what it did then. Nothing is measured, so it works on the frame the
+    /// exe fills the grid, and while the screen is still hidden.
+    fn recall_catalog(state: &mut State, ctx: &StableClient<'_>, contents: &str, count: usize) -> bool {
+        if count == 0 || state.recall_missed == Some(count) {
+            return false;
+        }
+        let Some(known) = Self::known_catalog(state, contents) else {
+            return false;
+        };
+        if known.pieces != catalog_pieces(ctx.ui_child_names(contents)) {
+            state.recall_missed = Some(count);
+            return false;
+        }
+        state.catalog = Some(Catalog { count, ..known.catalog.clone() });
+        state.catalog_layout = None;
+        state.veil_frames = 0;
+        true
+    }
+
     /// Puts the redesign's catalog in category order (see [`catalog_layout`]).
-    /// The exe's layout is read once it is in place ([`catalog_placed`]) and
-    /// has held still for [`SETTLE_FRAMES`]; the placement is made again when the item document
-    /// is re-read, and written again whenever the exe moves the slots back.
-    fn place_catalog(state: &mut State, ctx: &mut StableClient<'_>, contents: &str, count: usize) {
-        if state.catalog.as_ref().is_none_or(|catalog| catalog.count != count) {
+    /// The first time, the exe's layout is read once it is in place
+    /// ([`catalog_placed`]) and has held still for [`SETTLE_FRAMES`]; after
+    /// that the same reading is used at once ([`KnownCatalog`]). The placement
+    /// is made again when the item document is re-read, and written again
+    /// whenever the exe moves the slots back.
+    ///
+    /// `shown` is whether the grid is on screen. Rects mean nothing while it
+    /// is not: the prematch popup is built hidden, long before it is opened.
+    fn place_catalog(state: &mut State, ctx: &mut StableClient<'_>, contents: &str, count: usize, shown: bool) {
+        if state.catalog.as_ref().is_none_or(|catalog| catalog.count != count)
+            && !Self::recall_catalog(state, ctx, contents, count)
+        {
+            if !shown {
+                state.catalog_held = 0;
+                return;
+            }
             if state.catalog_missed == Some(count) {
                 return;
             }
@@ -2654,6 +2734,15 @@ impl ItemFilter {
                 return;
             };
             dump_catalog(ctx, contents, &catalog);
+            if !state.catalog_touched {
+                state.known_catalogs.retain(|known| known.contents != contents);
+                state.known_catalogs.push(KnownCatalog {
+                    contents: contents.to_string(),
+                    stamp: state.style_stamp,
+                    pieces: catalog_pieces(ctx.ui_child_names(contents)),
+                    catalog: catalog.clone(),
+                });
+            }
             state.catalog = Some(catalog);
             state.catalog_layout = None;
         }
@@ -2665,8 +2754,15 @@ impl ItemFilter {
             apply_catalog(ctx, contents, catalog, &layout, false);
             state.catalog_layout = Some(layout);
             state.catalog_places = state.paths_read;
+            state.catalog_rewrites = CATALOG_REWRITE_FRAMES;
+            state.catalog_touched = true;
+        } else if !shown {
+            state.catalog_rewrites = CATALOG_REWRITE_FRAMES;
         } else if let Some(layout) = state.catalog_layout.as_ref() {
-            if catalog_moved(ctx, contents, layout) {
+            if state.catalog_rewrites > 0 {
+                state.catalog_rewrites -= 1;
+                apply_catalog(ctx, contents, catalog, layout, false);
+            } else if catalog_moved(ctx, contents, layout) {
                 apply_catalog(ctx, contents, catalog, layout, true);
             }
         }
@@ -2869,6 +2965,7 @@ impl StableExtension for ItemFilter {
             state.catalog = None;
             state.catalog_layout = None;
             state.catalog_missed = None;
+            state.recall_missed = None;
             state.regroup_missed = None;
             state.grid_seen = None;
             state.grid_held = 0;
@@ -2960,16 +3057,16 @@ impl StableExtension for ItemFilter {
         if !classic && guard_grid(&mut state, ctx, &contents, count) {
             count = ctx.ui_child_count(&contents).unwrap_or(0);
         }
-        // All of these go by where the exe has put things, which is not known
-        // until the screen is drawn: the prematch popup is built hidden, long
-        // before it is opened.
-        if !classic && !shown(ctx, &contents) {
-            state.catalog_held = 0;
-        } else if !classic {
-            Self::place_catalog(&mut state, ctx, &contents, count);
-            trim_effect_text(ctx, &host);
-            trim_desc_text(&mut state, ctx, &host);
-            fit_effect_box(ctx, &host);
+        if !classic {
+            let on_screen = shown(ctx, &contents);
+            Self::place_catalog(&mut state, ctx, &contents, count, on_screen);
+            // These go by where the exe has put things, which is not known
+            // until the screen is drawn.
+            if on_screen {
+                trim_effect_text(ctx, &host);
+                trim_desc_text(&mut state, ctx, &host);
+                fit_effect_box(ctx, &host);
+            }
         }
         if classic && !state.regrouped && state.regroup_missed != Some(count) {
             if count > 0 && state.grid_seen == Some(count) {
@@ -3014,11 +3111,16 @@ impl StableExtension for ItemFilter {
             }
         }
         // Hidden while a regroup is still to come, so the player sees the
-        // grid only once it is in its final order.
-        let veil = classic
-            && !state.regrouped
-            && state.regroup_missed != Some(count)
-            && state.veil_frames < VEIL_MAX_FRAMES;
+        // grid only once it is in its final order. The redesign's grid is
+        // hidden only when its catalog is known and the exe has yet to fill
+        // the grid with it, which is a frame or two at most.
+        let veil = if classic {
+            !state.regrouped && state.regroup_missed != Some(count) && state.veil_frames < VEIL_MAX_FRAMES
+        } else {
+            state.catalog.as_ref().is_none_or(|catalog| catalog.count != count)
+                && state.veil_frames < CATALOG_VEIL_FRAMES
+                && Self::known_catalog(&state, &contents).is_some()
+        };
         if veil {
             state.veil_frames += 1;
         }
@@ -3429,6 +3531,17 @@ mod tests {
         // hidden one has no rect at all.
         assert!(!spread([173.0, 173.0, 173.0].map(Some)));
         assert!(!spread([Some(72.0), None, Some(362.0)]));
+    }
+
+    #[test]
+    fn a_catalog_is_known_by_its_pieces() {
+        let pieces = |names: &[&str]| catalog_pieces(names.iter().map(|name| name.to_string()).collect());
+        let known = pieces(&["head0", "tier_row0", "boots", "zeal"]);
+        // The exe's padding, the guards and second copies make no difference.
+        assert_eq!(known, pieces(&["head0", "tier_row0", "boots", "boots", "zeal", "", "pad_guard_0"]));
+        // Half filled, or with other items, it is not the same grid.
+        assert_ne!(known, pieces(&["head0", "tier_row0", "boots"]));
+        assert_ne!(known, pieces(&["head0", "tier_row0", "boots", "zeal", "sheen"]));
     }
 
     #[test]
