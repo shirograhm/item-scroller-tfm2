@@ -1179,91 +1179,81 @@ fn trim_desc_text(state: &mut State, ctx: &mut StableClient<'_>, host: &str) {
     }
 }
 
-/// The effect box, the pieces the exe stacks under it, and a piece it never
-/// moves, to tell layout positions from on-screen ones in the scrolling card.
+/// The effect box, the rule and builds list the exe stacks under it, and a
+/// piece it never moves, to tell layout positions from on-screen ones in the
+/// scrolling card.
 const EFFECT_BOX: &str = "item_detail.effect_box";
-const EFFECT_BELOW: [&str; 3] = ["item_detail.path_line", "item_detail.path", "item_detail.spacer"];
+const PATH_LINE: &str = "item_detail.path_line";
+const PATH: &str = "item_detail.path";
+/// An invisible strip from the card's top whose height is how far the card
+/// scrolls. It is never stacked with the rest: moved down, it pushed the
+/// builds list out of sight and made the card scroll over nothing.
+const CARD_SPACER: &str = "item_detail.spacer";
 const CARD_ANCHOR: &str = "item_detail.icon_slot";
 const CARD_ANCHOR_Y: f32 = 20.0;
 /// The box's room around its text: the text's y in it, above and below.
 const EFFECT_PAD: f32 = 24.0;
+/// The exe's own spacing (`item_info_d.rs`, game 0.8.0): from the box's bottom
+/// to the rule, to the builds list, and to the card's end without a list, and
+/// what it leaves under the list.
+const BOX_TO_LINE: f32 = 16.0;
+const BOX_TO_PATH: f32 = 32.0;
+const BOX_TO_END: f32 = 34.0;
+const PATH_TO_END: f32 = 20.0;
 
-/// How the exe stacks the pieces under the effect box for one item: each
-/// piece, top to bottom, with the gap between it and the bottom of the one
-/// above it (the box, for the first).
-#[derive(Debug, Default)]
-struct EffectSnapshot {
-    text: String,
-    below: Vec<(String, f32)>,
+/// How far the card scrolls: past the builds list when there is one (its
+/// height), or past the effect box, which ends at `box_bottom`.
+fn card_length(box_bottom: f32, path_height: Option<f32>) -> f32 {
+    match path_height {
+        Some(height) => box_bottom + BOX_TO_PATH + height + PATH_TO_END,
+        None => box_bottom + BOX_TO_END,
+    }
 }
 
 /// Sizes the effect box to its text. The exe estimates the height, a line
 /// out either way (a long effect ran out of the box, a short one left a blank
 /// line under it), so the text measures itself (`fit_height` in the layout)
-/// and the box and everything under it follow.
+/// and the box and everything under it follow, spaced as the exe spaces them.
 ///
-/// The pieces are stacked anew every frame from where the box is now, keeping
-/// only the gaps between them. Rects are a layout pass behind, so the frame a
-/// new item is hovered they can still show the last item's; absolute positions
-/// taken then left the builds list where the last item had it, overlapping a
-/// box the exe had moved down for an item with more stat lines. The gaps are
-/// the same either way, since a fitted card keeps the exe's gaps.
-fn fit_effect_box(state: &mut State, ctx: &mut StableClient<'_>, host: &str) {
+/// Rects are a layout pass behind, and a hidden node's is empty, so nothing is
+/// placed from a box that was only just shown.
+fn fit_effect_box(ctx: &mut StableClient<'_>, host: &str) {
     let box_path = join(host, EFFECT_BOX);
     if ctx.ui_visible(&box_path) != Some(true) {
-        state.effect = None;
         return;
     }
-    let text_path = join(host, EFFECT_TEXT);
-    let (Some(text), Some((_, box_y, _, box_h)), Some((_, _, _, text_h)), Some((_, anchor_y, _, _))) = (
-        ctx.ui_text(&text_path),
+    let (Some((_, box_y, _, box_h)), Some((_, _, _, text_h)), Some((_, anchor_y, _, anchor_h))) = (
         ctx.ui_node_rect(&box_path),
-        ctx.ui_node_rect(&text_path),
+        ctx.ui_node_rect(&join(host, EFFECT_TEXT)),
         ctx.ui_node_rect(&join(host, CARD_ANCHOR)),
     ) else {
         return;
     };
+    if box_h <= 0.0 || text_h <= 0.0 || anchor_h <= 0.0 {
+        return;
+    }
     let origin = anchor_y - CARD_ANCHOR_Y;
-
-    if state.effect.as_ref().is_none_or(|snapshot| snapshot.text != text) {
-        let mut pieces: Vec<(String, f32, f32)> = EFFECT_BELOW
-            .iter()
-            .filter_map(|path| {
-                let path = join(host, path);
-                let (_, y, _, h) = ctx.ui_node_rect(&path)?;
-                (y >= box_y + box_h - 0.5).then_some((path, y, h))
-            })
-            .collect();
-        pieces.sort_by(|a, b| a.1.total_cmp(&b.1));
-        let mut bottom = box_y + box_h;
-        let below = pieces
-            .into_iter()
-            .map(|(path, y, h)| {
-                let gap = (y - bottom).max(0.0);
-                bottom = y + h;
-                (path, gap)
-            })
-            .collect();
-        state.effect = Some(EffectSnapshot { text, below });
-    }
-    let Some(snapshot) = state.effect.as_ref() else {
-        return;
-    };
-    if text_h <= 0.0 {
-        return;
-    }
     let height = (text_h + EFFECT_PAD).round();
     if (box_h - height).abs() > 0.5 {
         ctx.ui_set_properties(&box_path, &format!("height: {height}px;"));
     }
-    let mut bottom = box_y - origin + height;
-    for (path, gap) in &snapshot.below {
+    let bottom = box_y - origin + height;
+    for (path, gap) in [(PATH_LINE, BOX_TO_LINE), (PATH, BOX_TO_PATH)] {
+        let path = join(host, path);
         let target = (bottom + gap).round();
-        let rect = ctx.ui_node_rect(path);
-        if rect.is_some_and(|(_, y, _, _)| (y - origin - target).abs() > 0.5) {
-            ctx.ui_set_properties(path, &format!("y: {target}px;"));
+        if ctx.ui_visible(&path) == Some(true)
+            && ctx.ui_node_rect(&path).is_some_and(|(_, y, _, _)| (y - origin - target).abs() > 0.5)
+        {
+            ctx.ui_set_properties(&path, &format!("y: {target}px;"));
         }
-        bottom = target + rect.map_or(0.0, |(_, _, _, h)| h);
+    }
+    let path = join(host, PATH);
+    let path_height = (ctx.ui_visible(&path) == Some(true))
+        .then(|| ctx.ui_node_rect(&path).map_or(0.0, |(_, _, _, h)| h));
+    let length = card_length(bottom, path_height).round();
+    let spacer = join(host, CARD_SPACER);
+    if ctx.ui_node_rect(&spacer).is_some_and(|(_, _, _, h)| (h - length).abs() > 0.5) {
+        ctx.ui_set_properties(&spacer, &format!("height: {length}px;"));
     }
 }
 
@@ -1373,6 +1363,41 @@ fn absorb_places(places: &mut ItemPlaces, document: &str) {
     }
 }
 
+/// Whether a node is on screen as far as it and its parents say: none of them
+/// is hidden.
+fn shown(ctx: &StableClient<'_>, path: &str) -> bool {
+    path.match_indices('.')
+        .map(|(end, _)| &path[..end])
+        .chain([path])
+        .all(|node| ctx.ui_visible(node) != Some(false))
+}
+
+/// Whether each of `starts` is known and past the one before it.
+fn spread(starts: impl IntoIterator<Item = Option<f32>>) -> bool {
+    let mut last = f32::NEG_INFINITY;
+    starts.into_iter().all(|start| {
+        let Some(start) = start.filter(|start| *start > last) else {
+            return false;
+        };
+        last = start;
+        true
+    })
+}
+
+/// Whether the exe's placement of the catalog has reached the rects. Until a
+/// layout pass has run on it, every piece is at the grid's corner at its
+/// template's size; read then, every column came out as the first, and all
+/// the items were stacked in it. The headings, side by side once placed, tell.
+/// A grid without headings cannot be told, and is taken as it is.
+fn catalog_placed(ctx: &StableClient<'_>, contents: &str) -> bool {
+    let head = |col: usize| join(contents, &format!("{CATALOG_HEAD_PREFIX}{col}"));
+    !ctx.ui_exists(&head(0))
+        || spread((0..CATEGORY_COUNT).map(|col| {
+            let (x, _, w, _) = ctx.ui_node_rect(&head(col))?;
+            (w > 0.0).then_some(x)
+        }))
+}
+
 /// The catalog as the exe laid it out, read once each time it builds the
 /// grid, since the rest is moved afterwards. Positions are within `#contents`.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1380,6 +1405,9 @@ struct Catalog {
     /// The grid's child count it was read at.
     count: usize,
     columns: [f32; CATEGORY_COUNT],
+    /// Each column's width: its heading's, which the exe sizes its own slots
+    /// in that column to (one column is wider than the rest).
+    widths: [f32; CATEGORY_COUNT],
     first_row: f32,
     row_gap: f32,
     row_height: f32,
@@ -1424,9 +1452,13 @@ fn read_catalog(ctx: &StableClient<'_>, contents: &str, count: usize, places: &I
     tier_rows.sort_by(|a, b| a.2.total_cmp(&b.2));
 
     let mut columns = [0.0; CATEGORY_COUNT];
-    for (col, x) in columns.iter_mut().enumerate() {
-        *x = rect(&format!("{CATALOG_HEAD_PREFIX}{col}"))
-            .map_or(CATALOG_COLUMN_X + CATALOG_COLUMN_PITCH * col as f32, |(x, _, _, _)| x - cx);
+    let mut widths = [CATALOG_COLUMN_PITCH - GRID_SPACING; CATEGORY_COUNT];
+    for col in 0..CATEGORY_COUNT {
+        let head = rect(&format!("{CATALOG_HEAD_PREFIX}{col}"));
+        columns[col] = head.map_or(CATALOG_COLUMN_X + CATALOG_COLUMN_PITCH * col as f32, |(x, _, _, _)| x - cx);
+        if let Some((_, _, w, _)) = head {
+            widths[col] = w;
+        }
     }
 
     let mut slots = Vec::new();
@@ -1479,6 +1511,7 @@ fn read_catalog(ctx: &StableClient<'_>, contents: &str, count: usize, places: &I
     Some(Catalog {
         count,
         columns,
+        widths,
         first_row: tier_rows[0].2,
         row_gap,
         row_height: if row_height > 0.0 { row_height } else { CATALOG_ROW_HEIGHT },
@@ -1538,20 +1571,36 @@ fn catalog_layout(catalog: &Catalog, places: &ItemPlaces) -> CatalogLayout {
 
 /// Writes a layout to the grid. With `moved_only`, only the slots that are
 /// not where the layout puts them, as when the exe has moved some back.
+///
+/// A slot also takes its new column's width: the exe sizes each slot for the
+/// column it put it in, so a slot moved to another column kept the width of
+/// the one it came from, and tiles in one column came out of varying widths.
+/// The name strip and label keep the template's insets ([`NAME_BG_INSET`],
+/// [`NAME_INSET`]).
 fn apply_catalog(ctx: &mut StableClient<'_>, contents: &str, catalog: &Catalog, layout: &CatalogLayout, moved_only: bool) {
     let height = catalog.row_height;
     let origin = ctx.ui_node_rect(contents).map(|(cx, cy, _, _)| (cx, cy));
     for (id, x, y) in &layout.slots {
         let slot = join(contents, id);
+        let width = catalog_column_width(catalog, *x);
         if moved_only {
-            let placed = origin.zip(ctx.ui_node_rect(&slot)).is_some_and(|((cx, cy), (sx, sy, _, _))| {
-                (sx - cx - x).abs() <= 0.5 && (sy - cy - y).abs() <= 0.5
+            let placed = origin.zip(ctx.ui_node_rect(&slot)).is_some_and(|((cx, cy), (sx, sy, sw, _))| {
+                (sx - cx - x).abs() <= 0.5 && (sy - cy - y).abs() <= 0.5 && width.is_none_or(|w| (sw - w).abs() <= 0.5)
             });
             if placed {
                 continue;
             }
         }
-        ctx.ui_set_properties(&slot, &format!("x: {x}px; y: {y}px; height: {height}px;"));
+        match width {
+            Some(width) => {
+                ctx.ui_set_properties(&slot, &format!("x: {x}px; y: {y}px; width: {width}px; height: {height}px;"));
+                ctx.ui_set_properties(&join(&slot, SLOT_NAME_BG), &format!("width: {}px;", width - NAME_BG_INSET));
+                ctx.ui_set_properties(&join(&slot, SLOT_NAME), &format!("width: {}px;", width - NAME_INSET));
+            }
+            None => {
+                ctx.ui_set_properties(&slot, &format!("x: {x}px; y: {y}px; height: {height}px;"));
+            }
+        }
         if let Some(strip) = catalog.strip {
             ctx.ui_set_properties(&join(&slot, SLOT_NAME_BG), &format!("height: {strip}px;"));
             ctx.ui_set_properties(&join(&slot, SLOT_NAME), &format!("height: {strip}px;"));
@@ -1607,6 +1656,12 @@ fn dump_catalog(ctx: &StableClient<'_>, contents: &str, catalog: &Catalog) {
     if let Ok(cwd) = std::env::current_dir() {
         let _ = std::fs::write(cwd.join(CATALOG_DUMP), body);
     }
+}
+
+/// The width of the catalog column at `x`, as [`catalog_layout`] placed it.
+fn catalog_column_width(catalog: &Catalog, x: f32) -> Option<f32> {
+    let col = catalog.columns.iter().position(|column| (column - x).abs() < 0.5)?;
+    Some(catalog.widths[col]).filter(|width| *width > 0.0)
 }
 
 /// Whether the exe has moved the catalog back since it was placed: checks a
@@ -2465,8 +2520,6 @@ struct State {
     catalog_seen: Option<usize>,
     catalog_held: u32,
     catalog_missed: Option<usize>,
-    /// The exe's sizing of the effect box for the item on the card.
-    effect: Option<EffectSnapshot>,
     /// The card's stats as cleaned, and the effect box raised to match.
     desc: Option<DescTrim>,
     /// Whether [`DESC_PROBE`] is on this screen.
@@ -2520,7 +2573,6 @@ impl State {
         self.catalog_seen = None;
         self.catalog_held = 0;
         self.catalog_missed = None;
-        self.effect = None;
         self.desc = None;
         self.desc_probe = false;
         self.guarded = None;
@@ -2580,15 +2632,15 @@ impl ItemFilter {
     }
 
     /// Puts the redesign's catalog in category order (see [`catalog_layout`]).
-    /// The exe's layout is read once it has held still for
-    /// [`SETTLE_FRAMES`]; the placement is made again when the item document
+    /// The exe's layout is read once it is in place ([`catalog_placed`]) and
+    /// has held still for [`SETTLE_FRAMES`]; the placement is made again when the item document
     /// is re-read, and written again whenever the exe moves the slots back.
     fn place_catalog(state: &mut State, ctx: &mut StableClient<'_>, contents: &str, count: usize) {
         if state.catalog.as_ref().is_none_or(|catalog| catalog.count != count) {
             if state.catalog_missed == Some(count) {
                 return;
             }
-            if count > 0 && state.catalog_seen == Some(count) {
+            if count > 0 && state.catalog_seen == Some(count) && catalog_placed(ctx, contents) {
                 state.catalog_held += 1;
             } else {
                 state.catalog_seen = Some(count);
@@ -2908,11 +2960,16 @@ impl StableExtension for ItemFilter {
         if !classic && guard_grid(&mut state, ctx, &contents, count) {
             count = ctx.ui_child_count(&contents).unwrap_or(0);
         }
-        if !classic {
+        // All of these go by where the exe has put things, which is not known
+        // until the screen is drawn: the prematch popup is built hidden, long
+        // before it is opened.
+        if !classic && !shown(ctx, &contents) {
+            state.catalog_held = 0;
+        } else if !classic {
             Self::place_catalog(&mut state, ctx, &contents, count);
             trim_effect_text(ctx, &host);
             trim_desc_text(&mut state, ctx, &host);
-            fit_effect_box(&mut state, ctx, &host);
+            fit_effect_box(ctx, &host);
         }
         if classic && !state.regrouped && state.regroup_missed != Some(count) {
             if count > 0 && state.grid_seen == Some(count) {
@@ -3366,10 +3423,26 @@ mod tests {
     }
 
     #[test]
+    fn unplaced_headings_are_not_a_catalog() {
+        assert!(spread([72.0, 217.0, 362.0].map(Some)));
+        // Before a layout pass they are all at the grid's corner, and a
+        // hidden one has no rect at all.
+        assert!(!spread([173.0, 173.0, 173.0].map(Some)));
+        assert!(!spread([Some(72.0), None, Some(362.0)]));
+    }
+
+    #[test]
+    fn card_scrolls_to_the_end_of_what_is_on_it() {
+        assert_eq!(card_length(300.0, None), 334.0);
+        assert_eq!(card_length(300.0, Some(200.0)), 552.0);
+    }
+
+    #[test]
     fn catalog_puts_items_under_their_category() {
         let catalog = Catalog {
             count: 0,
             columns: [72.0, 217.0, 362.0, 507.0, 652.0, 797.0, 942.0],
+            widths: [137.0; CATEGORY_COUNT],
             first_row: 40.0,
             row_gap: 10.0,
             row_height: 119.0,
